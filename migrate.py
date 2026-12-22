@@ -709,7 +709,7 @@ def make_journal(journal_id, name, page_ids, folder_id, sort=0):
     return {
         "_id": journal_id, "name": name, "pages": page_ids,
         "folder": folder_id, "sort": sort,
-        "ownership": {"default": -1}, "flags": {},
+        "ownership": {"default": 0}, "flags": {},
         "_stats": {
             "compendiumSource": None, "duplicateSource": None, "exportSource": None,
             "coreVersion": CORE_VERSION, "systemId": SYSTEM_ID,
@@ -1292,6 +1292,12 @@ def parse_part_record(buf, start, end):
     if post + 250 > end:
         return r
 
+    # Experience value (int32 at +5): the DMG "XP Value" of magic items; 0 on
+    # every mundane record and on magic items the DMG gives no value for.
+    xp = struct.unpack_from('<i', buf, post + 5)[0]
+    if 0 < xp <= 1_000_000:
+        r['xp'] = xp
+
     # Item category code (uint16 at +148) — high byte = category, low byte = sub-id.
     # NOT a direct EQUIP slot index; kept for reference only.
     if post + 148 + 2 <= end:
@@ -1841,6 +1847,44 @@ _SPHERE_NAMES = {'All','Animal','Astral','Chaos','Combat','Creation','Elemental'
     'War','Wards','Weather'}
 
 
+def _read_spell_school_sphere_lists(buf, q, end):
+    """(schools, spheres) read by count after a spell's saving-throw string, or
+    None if the bytes do not have that shape."""
+    def pascal(pos):
+        if pos >= end:
+            return None, pos
+        n = buf[pos]
+        seq = buf[pos+1:pos+1+n]
+        if pos + 1 + n > end or any(b < 32 for b in seq):
+            return None, pos
+        return seq.decode('cp1252', 'replace'), pos + 1 + n
+    for _ in range(2):                       # sensory, subtlety
+        v, q = pascal(q)
+        if v is None:
+            return None
+    q += 4                                   # int32 spell id
+    v, q = pascal(q)                         # short summary ("Restores 1d8 hit points."), often empty
+    if v is None:
+        return None
+    lists = []
+    for _ in range(2):                       # schools, spheres
+        if q + 2 > end:
+            return None
+        cnt = struct.unpack_from('<H', buf, q)[0]
+        q += 2
+        if cnt > 30:
+            return None
+        items = []
+        for _ in range(cnt):
+            v, q = pascal(q)
+            if v is None:
+                return None
+            if v:                            # a few lists carry an empty slot
+                items.append(v)
+        lists.append(items)
+    return lists[0], lists[1]
+
+
 def parse_spell_record(buf, start, end):
     """Parse one CSpellsOb record (a spell). Reads name,
     class type (int32 @+8: 1=wizard else priest), level (@+16), then school/
@@ -1898,6 +1942,17 @@ def parse_spell_record(buf, start, end):
                 r[k] = v
         p = q
         fields_order = ['school']
+        # Then: sensory, subtlety (Pascal, may be empty), int32 spell id, a
+        # short summary Pascal (usually empty), uint16 school count + school Pascals, uint16 sphere count +
+        # sphere Pascals ("\x02\x00 Abjuration Invocation/Evocation \x01\x00
+        # Combat"). Read the two lists by their counts so a priest spell's
+        # spheres are never confused with its schools.
+        tail = _read_spell_school_sphere_lists(buf, q, end)
+        if tail:
+            r['schools'], r['spheres'] = tail
+            r['school'] = r['schools'][0] if r['schools'] else ''
+            r['extra_schools_spheres'] = r['schools'][1:] + r['spheres']
+            return r
     else:
         fields_order = ['area_of_effect', 'casting_time', 'components',
                         'duration', 'range', 'saving_throw', 'school']
@@ -2049,6 +2104,22 @@ def parse_monster_record(buf, start, end):
             if len(pascals_after) >= 1: r['display_name']    = pascals_after[0]
             if len(pascals_after) >= 2: r['alignment']       = pascals_after[1]
             if len(pascals_after) >= 3: r['climate_terrain'] = pascals_after[2]
+    # The genus Pascal differs from the record name for ~half the records
+    # ("Dragon, Red, adult", "Goblin (lair)"), so the walk above misses or reads
+    # another field. The alignment is stored as one exact label ("Chaotic Evil")
+    # after the Damage landmark, followed by climate/terrain: find it directly.
+    if r.get('alignment') not in _ALIGN_MAP:
+        r.pop('alignment', None)
+        hits = []
+        for label in _ALIGN_MAP:
+            q = buf.find(bytes([len(label)]) + label.encode('latin-1'), max(dmg_pos, start), end)
+            if q >= 0:
+                hits.append((q, label))
+        if hits:
+            q, r['alignment'] = min(hits)
+            clim, _ = read_pascal(buf, q + 1 + len(r['alignment']))
+            if clim and clim.isprintable():
+                r['climate_terrain'] = clim
 
     # No THAC0 fallback computation: the "20 - HD" formula is itself rules data
     # (PHB Table 38 / DMG). When MONSTER.DAT bytes don't yield a THAC0 value,
@@ -4094,10 +4165,14 @@ def _make_action(name, type_='cast', *, img='', targeting='single',
     owning item — e.g. a potion — when the action fires)."""
     resource = {"type": "none", "itemId": "", "reusetime": "",
                 "count": {"cost": 0, "min": 0, "max": 0, "value": 0}}
-    if charges_per_day > 0:
-        resource = {"type": "charges", "itemId": "", "reusetime": "day",
+    if charges_per_day:
+        # ARS resource type is 'charged' with reusetime 'daily'; count.value is
+        # the number of uses already SPENT. count.max may be a level formula
+        # (string, ARS >= 2026.11.30).
+        resource = {"type": "charged", "itemId": "", "reusetime": "daily",
+                    "trackTime": 0,
                     "count": {"cost": 1, "min": 0, "max": charges_per_day,
-                              "value": charges_per_day}}
+                              "value": 0}}
     elif consume_item:
         resource = {"type": "item", "itemId": "", "reusetime": "",
                     "count": {"cost": 1, "min": 0, "max": 1, "value": 0},
@@ -4125,6 +4200,26 @@ def _make_action(name, type_='cast', *, img='', targeting='single',
                            "outOfRangeColor":"#a80000"},
         },
     }
+
+
+# Action types whose resource ARS actually spends (config.js chargedActions). A
+# cost put on any other type (heal, damage, effect) is shown but never deducted.
+_ARS_CHARGED_ACTION_TYPES = {'cast', 'castmelee', 'castranged', 'ranged', 'melee', 'thrown', 'use'}
+
+
+def _with_charge_leads(actions):
+    """Move the resource of every heal/damage/effect action onto a leading 'use'
+    action of the same name, so using it spends the charge."""
+    out = []
+    for act in actions:
+        if act['resource'].get('type', 'none') != 'none' and act['type'] not in _ARS_CHARGED_ACTION_TYPES:
+            lead = _make_action(act['name'], type_='use', targeting='self', img=act['img'])
+            lead['resource'], act['resource'] = act['resource'], lead['resource']
+            out.append(lead)
+        out.append(act)
+    for i, act in enumerate(out):
+        act['sort'] = i
+    return out
 
 
 def _make_action_group(name, img, actions, description=''):
@@ -5408,7 +5503,7 @@ def make_class_item(cls, description=''):
             "hitDiceCap":  cls.get('hit_dice_cap'),
             "hpAfterCap":  cls.get('hp_after_cap'),
         }},
-        "folder": None, "sort": 0, "ownership": {"default": -1}, "_stats": _stats_block(),
+        "folder": None, "sort": 0, "ownership": {"default": 0}, "_stats": _stats_block(),
     }
 
 
@@ -5692,7 +5787,9 @@ def make_part_item(part, img_path=None, base_weapons=None):
     magic_bonus = part.get('magic_bonus', 0)
     dmg_bonus = part.get('magic_bonus_dmg', magic_bonus)
     is_magic = (bool(part['magic_flag']) if part.get('magic_flag') is not None
-                else bool(magic_bonus) or bool(re.search(r'[+\-]\d', part['name'])))
+                # no flag string: an XP value also means magic (0 mundane records have one)
+                else bool(magic_bonus) or bool(part.get('xp'))
+                or bool(re.search(r'[+\-]\d', part['name'])))
     size = _SIZE_NORMALIZE.get(part.get('size_category', ''), 'medium')
 
     # Common ARSItem attributes (OSRIC shape). classRestrictions isn't an ARS
@@ -5750,7 +5847,7 @@ def make_part_item(part, img_path=None, base_weapons=None):
         "quantity": None,
         "weight": part.get('weight', 0.0),
         "cost": {"value": part.get('cost_gp', 0), "currency": "gp"},
-        "source": "", "xp": 0,
+        "source": "", "xp": part.get('xp', 0),
     }
     # Gems / art objects price themselves in the name. This wins over cost_gp:
     # the DAT cost is a single byte, so values >255 wrap (Art Object 300 gp →
@@ -5910,7 +6007,7 @@ def make_part_item(part, img_path=None, base_weapons=None):
         "img": img_path or "icons/svg/item-bag.svg",
         "system": system,
         "effects": [e["_id"] for e in effect_docs], "flags": flags,
-        "folder": None, "sort": 0, "ownership": {"default": -1}, "_stats": _stats_block(),
+        "folder": None, "sort": 0, "ownership": {"default": 0}, "_stats": _stats_block(),
     }
     return item, effect_docs
 
@@ -7125,6 +7222,7 @@ _SPELL_CAST_SHAPES = {
     453: 'r',       # Babble — 30-ft radius
     463: 'sq',      # Demi-shadow Monsters — 20-ft cube
     480: 'sq',      # Bless — 50-ft cube
+    435: 'path',    # Detect Good — 10 x 180 ft.
     482: 'path',    # Detect Evil — 10 ft x 120 yds
     490: 'sq',      # Snake Charm — 30-ft cube
     492: 'sq',      # Hold Animal — 1-4 animals in 40-ft cube
@@ -7256,6 +7354,7 @@ def _spell_range_formula(rng, lvl):
 
 _DUR_UNITS = {'rd': 'round', 'round': 'round', 'turn': 'turn', 'hr': 'hour',
               'hour': 'hour', 'day': 'day'}
+_UNIT_ROUNDS = {'round': 1, 'turn': 10, 'hour': 60, 'day': 1440}   # ARS time units, in rounds
 _DUR_RE = re.compile(
     r'(\d+)\s*(rd|round|turn|hr|hour|day)s?\.?\s*(/\s*(?:lvl|level))?'
     r'(?:\s*\+\s*(\d+)\s*(rd|round|turn|hr|hour|day)s?\.?\s*/\s*(?:lvl|level))?', re.I)
@@ -7263,15 +7362,20 @@ _DUR_RE = re.compile(
 
 def _spell_duration(dur, lvl):
     """{'formula', 'type'} from the DAT Duration field ('2 rounds/level',
-    '4 turns + 1 turn/level', '6 turns'). Mixed units or anything else →
-    empty formula (the GM ends the effect)."""
+    '4 turns + 1 turn/level', '1 turn + 5 rounds/level', '6 turns'). Anything
+    else → empty formula (the GM ends the effect)."""
     m = _DUR_RE.fullmatch((dur or '').strip().rstrip('.'))
     if not m:
         return {'formula': '', 'type': 'round'}
     a, ua, per, b, ub = m.groups()
     ua = _DUR_UNITS[ua.lower()]
     if b and _DUR_UNITS[ub.lower()] != ua:
-        return {'formula': '', 'type': 'round'}
+        # "1 turn + 5 rounds/level": express both in the smaller unit
+        ub = _DUR_UNITS[ub.lower()]
+        small = min((ua, ub), key=_UNIT_ROUNDS.get)
+        a = str(int(a) * _UNIT_ROUNDS[ua] // _UNIT_ROUNDS[small])
+        b = str(int(b) * _UNIT_ROUNDS[ub] // _UNIT_ROUNDS[small])
+        ua = small
     if per:
         f = lvl if a == '1' else f'({a}*{lvl})'
     else:
@@ -7407,6 +7511,144 @@ def _displacement_effect(name, origin):
                             origin, transfer=True)
 
 
+# ── Detection effects (ARS >= 2026.11.30: detect-*; find-traps is older) ─────
+# While the effect lasts, the owner of the token sees matching tokens / secret
+# doors glow within the range (a circle that ignores walls — ARS has no path).
+# detect-* values are JSON ({"range": feet}); find-traps is a plain number.
+#
+# _SPELL_DETECTIONS: index → (range source, [change keys]). Range sources: 'path'
+# the length of the DAT Area of Effect ("10 x 60 ft"); a regex on the Area of
+# Effect whose groups are (base feet, feet per level) or (feet per level,); a
+# ('text', regex) pair read in the description.
+_AOE_BASE_PER_LVL = r'(\d+) ft \+ (\d+) ft/lvl'
+_AOE_PER_LVL = r'(\d+) x \d+ ft area/lvl'
+_VISION_FT = ('text', r'range of vision conferred is (\d+) feet')
+_SPELL_DETECTIONS = {
+    11:  ('path', ['detect-magic']),                 # Detect Magic (W)
+    530: ('path', ['detect-magic']),                 # Detect Magic (P)
+    50:  ('path', ['detect-evil']),                  # Detect Evil (W)
+    482: ('path', ['detect-evil']),                  # Detect Evil (P)
+    435: ('path', ['detect-good']),                  # Detect Good (W)
+    875: ('path', ['detect-good']),                  # Detect Good (P)
+    12:  (_AOE_BASE_PER_LVL, ['detect-undead']),     # Detect Undead
+    392: (_AOE_PER_LVL, ['detect-secret']),          # Detect Secret Passages and Portals
+    532: ('path', ['find-traps']),                   # Detect Snares & Pits
+    535: ('path', ['find-traps']),                   # Find Traps
+    238: (_VISION_FT, ['detect-secret']),            # True Seeing (W): secret doors only
+    546: (_VISION_FT, ['detect-secret', 'detect-evil', 'detect-good']),   # True Seeing (P): also alignment auras
+}
+_DETECT_ON_TARGET = {238, 546}      # cast on a touched creature, not on the caster
+
+# _ITEM_DETECTIONS: PARTS.DAT index → groups. 'take' = existing group whose
+# first action is kept as the lead; every other action of it is replaced.
+# rng / charge / dur are regex anchors in the item's own text; unit = ARS unit.
+_ITEM_DETECTIONS = {
+    2344: [dict(group='Activate', take='Activate', name='Detect Enemies', key='detect-enemy',   # Wand of Enemy Detection
+                rng=r'Detection range is a (\d+)-foot', charge=r'requires (\w+) charge to operate',
+                dur=r'to operate for (one) ?turn', unit='turn')],
+    2352: [dict(group='Detect Magic', take='Detect Magic', name='Detect Magic', key='detect-magic',   # Wand of Magic Detection
+                rng=r'within a (\d+)-foot radius', charge=r'(\w+) charge is expended per turn',
+                dur=r'(One) charge is expended per turn', unit='turn')],
+    2358: [dict(group='Locate Secret Doors', take='Activate', name='Locate Secret Doors', key='detect-secret',   # Wand of Secret Door and Trap Location
+                rng=r'radius of (\d+) feet for secret door', charge=r'draws (\w+) charge',
+                dur=r'requires (\w+) round to function', unit='round'),
+           dict(group='Locate Traps', name='Locate Traps', key='find-traps',
+                rng=r'and (\d+) feet for trap location', charge=r'draws (\w+) charge',
+                dur=r'requires (\w+) round to function', unit='round')],
+}
+# Class abilities (PHB and Skills & Powers) → change key; range, duration and
+# uses are read from the ability's own text.
+_CLASS_DETECTIONS = {'detect evil': 'detect-evil', 'detection': 'detect-evil',
+                     'detect magic': 'detect-magic', 'detect undead': 'detect-undead'}
+_ABILITY_RANGE_RE = re.compile(r"(\d+)\s*(?:feet|foot|['\u2019])\s*(?:away|long)", re.I)
+_ABILITY_ROUND_RE = re.compile(r'takes (\w+) round', re.I)
+_USES_PER_LEVELS_RE = re.compile(r'once a day for every (\w+) levels', re.I)
+
+
+def _detection_change(key, rng):
+    return (key, 'custom', str(rng) if key == 'find-traps' else '{"range": %s}' % rng)
+
+
+def _spell_detection_range(src, spell, item, lvl):
+    aoe = spell.get('area_of_effect')
+    if src == 'path':
+        geo = _spell_aoe_shape('path', aoe, lvl)
+        return geo[1]['length'] if geo else None
+    if isinstance(src, tuple):
+        m = re.search(src[1], _text_of(item['system'].get('description')), re.I)
+        return m.group(1) if m else None
+    m = re.search(src, aoe or '', re.I)
+    if not m:
+        return None
+    g = m.groups()
+    return f'[[{g[0]}+({g[1]}*{lvl})]]' if len(g) == 2 else f'[[{g[0]}*{lvl}]]'
+
+
+def _add_item_detections(item, part_index):
+    """Detection actions of _ITEM_DETECTIONS: a lead that spends the charge, then
+    the ARS detection effect. Returns the number of effects added."""
+    specs = _ITEM_DETECTIONS.get(part_index)
+    if not specs:
+        return 0
+    groups = item['system'].setdefault('actionGroups', [])
+    text = _text_of(item['system'].get('description'))
+    icon = item.get('img') or 'icons/svg/eye.svg'
+    n = 0
+    for sp in specs:
+        rng = _anchor_number(text, sp['rng'])
+        cost = _anchor_number(text, sp['charge'])
+        dur = _anchor_number(text, sp['dur'])
+        if not (rng and cost and dur):
+            print(f"  WARNING: item detection — anchor not found in {item['name']}: {sp['name']}")
+            continue
+        group = next((g for g in groups if g.get('name') == sp.get('take')), None)
+        if group is None:
+            group = _make_action_group(sp['group'], icon,
+                                       [_make_action(sp['group'], type_='use', targeting='self', img=icon)])
+            groups.append(group)
+        lead = group['actions'][0]
+        group['name'] = lead['name'] = sp['group']
+        lead['resource'] = {'type': 'powered', 'itemId': '', 'reusetime': '', 'trackTime': 0,
+                            'count': {'cost': cost, 'min': 0, 'max': 1, 'value': 0}}
+        eff = _effect_action(sp['name'], lead['img'], [_detection_change(sp['key'], rng)],
+                             {'formula': str(dur), 'type': sp['unit']}, targeting='self', applyself=True)
+        eff['sort'] = 1
+        group['actions'] = [lead, eff]
+        n += 1
+    return n
+
+
+def _class_detection_groups(name, icon, text):
+    """Detect Evil / Magic / Undead class abilities: the detection effect, after a
+    lead action when the text limits the uses ("once a day for every two
+    levels" → a level formula, ARS >= 2026.11.30)."""
+    key = _CLASS_DETECTIONS.get(name.lower().strip())
+    text = _text_of(text)
+    m = _ABILITY_RANGE_RE.search(text) if key else None
+    if not m:
+        return []
+    name = ' '.join(w[:1].upper() + w[1:] for w in name.split())
+    r = _ABILITY_ROUND_RE.search(text)
+    rounds = _num(r.group(1)) if r else None
+    eff = _effect_action(name, icon, [_detection_change(key, m.group(1))],
+                         {'formula': str(rounds) if rounds else '', 'type': 'round'},
+                         targeting='self', applyself=True)
+    acts = [eff]
+    uses = _uses_per_levels(text)
+    if uses:
+        acts.insert(0, _make_action(name, type_='use', targeting='self', img=icon, charges_per_day=uses))
+        eff['sort'] = 1
+    return [_make_action_group(name, icon, acts)]
+
+
+def _uses_per_levels(text):
+    """'once a day for every two levels' → 'floor(@rank.levels.arcane/2)'; '' if
+    the text has no such rule (only mage abilities use this wording)."""
+    m = _USES_PER_LEVELS_RE.search(text or '')
+    n = _num(m.group(1)) if m else None
+    return f'floor(@rank.levels.arcane/{n})' if n else ''
+
+
 _AURA_COLORS = {'friendly': '#3a8f3a', 'hostile': '#a83232', 'all': '#c9b037'}
 
 
@@ -7423,7 +7665,8 @@ def _effect_action(name, img, changes, duration, targeting='single', applyself=F
     return act
 
 
-_SPELL_AREA_STATS = {'castshape': 0, 'aura': 0, 'effect': 0, 'special': 0, 'missed': []}
+_SPELL_AREA_STATS = {'castshape': 0, 'aura': 0, 'effect': 0, 'special': 0,
+                     'detection': 0, 'missed': []}
 
 
 def _add_spell_area_actions(item, idx, spell, items_by_index):
@@ -7487,6 +7730,18 @@ def _add_spell_area_actions(item, idx, spell, items_by_index):
             else:
                 added.append(_effect_action(eff['name'], img, changes, duration))
                 st['effect'] += 1
+    det = _SPELL_DETECTIONS.get(idx)
+    if det:
+        rng = _spell_detection_range(det[0], spell, item, lvl)
+        if rng is None:
+            st['missed'].append((idx, 'detection'))
+        else:
+            on_self = idx not in _DETECT_ON_TARGET
+            added.append(_effect_action(
+                item['name'], img, [_detection_change(k, rng) for k in det[1]],
+                _spell_duration(spell.get('duration'), lvl),
+                targeting='self' if on_self else 'single', applyself=on_self))
+            st['detection'] += 1
     hs = _SPELL_HIT_SPECIALS.get(idx)
     if hs:
         key, rx, tpl, self_ = hs
@@ -7573,8 +7828,13 @@ def make_spell_item(spell, desc_override_rel=None):
     dmg        = _spell_damage_formula(description)
     aoe_raw    = (spell.get('area_of_effect','') or '').lower()
     targeting  = 'self' if 'caster' in aoe_raw else 'single'
-    sphere     = (spell.get('extra_schools_spheres') or [''])[0] if cls == 'priest' else ''
-    extra_spheres = spell.get('extra_schools_spheres', []) if cls == 'priest' else []
+    if 'spheres' in spell:                   # read by count from SPELLS.DAT
+        spheres = spell['spheres']
+        sphere = spheres[0] if spheres else ''
+        extra_spheres = spheres[1:]
+    else:
+        sphere     = (spell.get('extra_schools_spheres') or [''])[0] if cls == 'priest' else ''
+        extra_spheres = spell.get('extra_schools_spheres', []) if cls == 'priest' else []
     # Spell schema (ARSItemSpell, verified against ARS 2026.05.25 + osric 2026.05.20):
     # level/school/sphere/range/components/durationText/castingTime/areaOfEffect/save/learned
     # live at the TOP of system.{}, not under system.attributes.
@@ -7592,8 +7852,9 @@ def make_spell_item(spell, desc_override_rel=None):
             "description":  description,
             "type":         spell_type,
             "level":        spell.get('level', 0),
-            "school":       school,
-            "sphere":       sphere,
+            # every school / sphere the CD lists ("Animal, Divination")
+            "school":       ", ".join(spell.get('schools') or []) or school,
+            "sphere":       ", ".join(spell['spheres']) if 'spheres' in spell else sphere,
             "range":        spell.get('range', ''),
             "components":   _resolve_spell_components(
                                 spell.get('components', ''), description),
@@ -7614,7 +7875,7 @@ def make_spell_item(spell, desc_override_rel=None):
         # spheres) in a module flag — ARS schema only carries one `sphere`.
         "effects": [],
         "flags": {"adnd2": {"spellClass": cls, "extraSpheres": extra_spheres}},
-        "folder": None, "sort": 0, "ownership": {"default": -1}, "_stats": _stats_block(),
+        "folder": None, "sort": 0, "ownership": {"default": 0}, "_stats": _stats_block(),
     }
 
 
@@ -7656,7 +7917,7 @@ def make_power_item(power, description=''):
             "powerCostDefense": '0',
         },
         "effects": [], "flags": {"adnd2": {}},
-        "folder": None, "sort": 0, "ownership": {"default": -1}, "_stats": _stats_block(),
+        "folder": None, "sort": 0, "ownership": {"default": 0}, "_stats": _stats_block(),
     }
 
 
@@ -8031,7 +8292,7 @@ def make_monster_actor(monster, img_path=None, categories=None, fighter_saves=No
             "texture": {"src": img},
         },
         "items": [], "effects": [], "flags": {"adnd2": {}},
-        "folder": None, "sort": 0, "ownership": {"default": -1}, "_stats": _stats_block(),
+        "folder": None, "sort": 0, "ownership": {"default": 0}, "_stats": _stats_block(),
     }
 
 
@@ -9588,16 +9849,26 @@ def _class_ability_action_groups(name, text=''):
         # second, inert Turn Undead button.
         return []
 
+    det = _class_detection_groups(name, icon, text)
+    if det:
+        return det
+
+    if low.strip() == 'read magic':
+        uses = _uses_per_levels(_text_of(text))
+        return [_make_action_group('Read Magic', icon, [
+            _make_action('Read Magic', type_='cast', targeting='self', img=icon,
+                         charges_per_day=uses)])] if uses else []
+
     if 'lay on hands' in low:
         # Heal-per-level multiplier read from the text ('N hit points per
         # level'); if absent we emit no fabricated formula.
         mult = _parse_points_per_level(text)
         formula = f'@rank.levels.max*{mult}' if mult else ''
-        return [_make_action_group('Lay on Hands', icon, [
-            _make_action('Heal', type_='heal', targeting='single', img=icon,
+        return [_make_action_group('Lay on Hands', icon, _with_charge_leads([
+            _make_action('Lay on Hands', type_='heal', targeting='single', img=icon,
                          formula=formula,
                          charges_per_day=_parse_per_day(text)),
-        ])]
+        ]))]
 
     if 'cure disease' in low:
         return [_make_action_group('Cure Disease', icon, [
@@ -10935,6 +11206,7 @@ def _add_item_mechanic_actions(item, part_index):
                 res['type'] = 'charged'
                 res['reusetime'] = {'daily': 'daily', 'weekly': 'weekly'}.get(kind, '')
                 res['count'].update({'cost': 1, 'max': n or 1})
+        acts = _with_charge_leads(acts)
         target = next((g for g in item['system'].setdefault('actionGroups', [])
                        if g.get('name') == spec['group']), None)
         if target:
@@ -10991,6 +11263,7 @@ def migrate_items():
     skipped_nonitem = 0
     powers_added = 0
     mech_added = 0
+    detect_added = 0
     desc_by_index = {}
     for part_index, part in enumerate(parts):
         if _is_non_item_part(part['name']):   # S&P build data, not equipment
@@ -11006,6 +11279,7 @@ def migrate_items():
             item['system']['description'] = desc_by_index.get(src, '')
         powers_added += _add_item_spell_powers(item, part_index)
         mech_added += _add_item_mechanic_actions(item, part_index)
+        detect_added += _add_item_detections(item, part_index)
         if part_index in _DISPLACEMENT_ITEMS:
             ef = _displacement_effect(item['name'],
                                       f"Compendium.{MODULE_ID}.adnd2-items.Item.{item['_id']}")
@@ -11023,6 +11297,8 @@ def migrate_items():
             print(f"    {count} items...")
     if powers_added:
         print(f"  {powers_added} spell powers added to magic items")
+    if detect_added:
+        print(f"  {detect_added} detection effects added to magic items")
     if mech_added:
         print(f"  {mech_added} curated heal/damage actions added to magic items")
     for f in folders.values():
@@ -11082,7 +11358,8 @@ def migrate_spells():
     area_added = sum(_add_spell_area_actions(built[i], i, spells[i], built) for i in built)
     st = _SPELL_AREA_STATS
     print(f"  {area_added} area actions on spells ({st['castshape']} templates, "
-          f"{st['aura']} auras, {st['effect']} effects, {st['special']} hit specials)")
+          f"{st['aura']} auras, {st['effect']} effects, {st['special']} hit specials, "
+          f"{st['detection']} detections)")
     if st['missed']:
         print(f"  ⚠ area anchors not found: {st['missed']}")
     for idx, spell in enumerate(spells):
@@ -13246,7 +13523,7 @@ def make_treasure_table(table, table_id, table_uuids, item_uuids):
         "replacement": True, "displayRoll": True,
         "img": "icons/sundries/gaming/dice-pair-white-green.webp",
         "results": result_ids,
-        "folder": None, "sort": 0, "ownership": {"default": -1},
+        "folder": None, "sort": 0, "ownership": {"default": 0},
         "flags": {}, "_stats": _stats_block(),
     }
     return doc, results
@@ -13530,7 +13807,9 @@ def write_module_json(stats):
         "compatibility": {"minimum": "14", "verified": "14"},
         "authors": [{"name": "Hawkwood", "flags": {}},
                     {"name": "Claude Code", "flags": {}}],
-        "relationships": {"systems": [{"id": "ars", "type": "system"}]},
+        # 2026.11.30: detect-* effects and level formulas in an action's max uses
+        "relationships": {"systems": [{"id": "ars", "type": "system",
+                                       "compatibility": {"minimum": "2026.11.30"}}]},
         "packs": packs,
     }
     out_path = os.path.join("adnd2-compendium", "module.json")
@@ -13844,6 +14123,7 @@ def main():
 
     # ─── Phase 3 — DATABASE/*.DAT migration ───────────────────────────────────
     phase3_stats = {}
+    phase3_failed = False
     if os.path.isdir(DATABASE_BASE):
         print(f"\n{'='*60}")
         print(f"PHASE 3 — DATABASE/*.DAT migration")
@@ -13863,6 +14143,7 @@ def main():
         except Exception as e:
             print(f"  Phase 3 error: {e}")
             import traceback; traceback.print_exc()
+            phase3_failed = True
     else:
         print(f"\n  Phase 3 skipped: {DATABASE_BASE} not found.")
 
@@ -13888,6 +14169,9 @@ def main():
               f"Skills (rogue + NWP): {phase3_stats.get('skills', 0)}, "
               f"Character Kits (backgrounds): {phase3_stats.get('backgrounds', 0)}")
         print(f"  Phase 5 — Treasure roll tables: {phase3_stats.get('treasure', 0)}")
+    if phase3_failed:
+        print("\n✗ A phase stopped on the error shown above — the module is INCOMPLETE.")
+        sys.exit(1)
     if pack_failures:
         print(f"\n✗ {pack_failures} pack(s) failed — the module is INCOMPLETE. "
               f"Close Foundry, pause OneDrive syncing and run again.")

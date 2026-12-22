@@ -108,6 +108,10 @@ Some spells have extra actions:
 - **Effects**: Protection From Evil and Good on the creature touched; Mirror Image and
   Stoneskin, whose number of images or blocked attacks is rolled when the effect is applied
   and goes down with each attack.
+- **Detections**: Detect Evil, Good, Magic, Undead and Secret Passages, Find Traps, Detect
+  Snares & Pits and True Seeing make what they detect glow for the caster's player. ARS
+  detects all around the token and through walls, not along a path, and Detect Evil shows
+  every creature of evil alignment.
 
 To apply an aura or an effect, click its **Effect (…)** button in the chat card. When the
 spell is centred on the caster, the effect goes on the caster's token by itself. When it is
@@ -115,6 +119,9 @@ cast on another creature (touch, Silence, Protection 10' Radius, Stoneskin), tar
 creature's token first.
 
 ![Prayer](docs/images/spell-prayer-card.png)
+
+Reversible wizard spells come with their reverse as a second spell: each one is learned, and
+counted, separately.
 
 Left empty: every other spell effect (charm, hold, sleep, light and darkness…). The GM
 applies them.
@@ -135,7 +142,10 @@ Filled, as actions:
 
   ![Staff of striking](docs/images/item-staff-strikes.png)
 
-Every magic item has its **Magic** box ticked.
+- **Detections** for the wands of enemy detection, magic detection, and secret door and trap
+  location.
+
+Every magic item has its **Magic** box ticked, and its **XP** value when the DMG gives one.
 
 ![Wand of fire](docs/images/item-wand-of-fire-actions.png)
 

@@ -39,7 +39,7 @@ Running the script produces an `adnd2-compendium/` directory containing **11 Fou
   > <a href="https://www.tsrarchive.com/add/add-cd2x.jpg"><img src="https://www.tsrarchive.com/add/add-cd2x.jpg" alt="AD&amp;D Core Rules 2.0 Expansion CD-ROM" width="50%"></a>
 - **Python 3.8+**
 - **Node.js** with [fvtt-cli](https://github.com/foundryvtt/foundryvtt-cli) — used to write the Foundry LevelDB packs
-- **Foundry VTT v14** with the **ARS** system installed (Variant 2)
+- **Foundry VTT v14** with the **ARS** system **2026.11.30 or later** installed (Variant 2)
 
 Install fvtt-cli globally:
 
