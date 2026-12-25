@@ -11,7 +11,8 @@ Both rule sets are in the module side by side; there is no setting to choose one
   *Psionicists* folders, the Skills & Powers versions, marked **(CP)**, in *Classes (CP)*.
 - **Nonweapon proficiencies**: *Nonweapon Proficiencies (PHB)* and *Nonweapon Proficiencies
   (S&P)* folders. A proficiency found in both books is there twice, with the same name.
-- **Character kits** grant the proficiencies of their own book, PHB or S&P.
+- **Character kits**: the kits of the handbooks grant PHB proficiencies. The Skills & Powers
+  kits, in *General Kits*, grant none, as in the book.
 
 ### Creating a PHB character
 
@@ -20,7 +21,10 @@ Both rule sets are in the module side by side; there is no setting to choose one
 3. Drag a class from the *Warriors*, *Priests*, *Rogues*, *Wizards* or *Psionicists*
    folder. It grants the class abilities as the character reaches their level, and the
    rogue skills of thieves and bards.
-4. Optionally, drag a kit from *AD&D 2e Character Kits*. It grants its proficiencies.
+4. Optionally, drag a kit from *AD&D 2e Character Kits*. It grants its benefits, its
+   hindrances and its free proficiencies. Add yourself the ones left to a choice ("Tracking
+   or Set Snares", a craft, a weapon to pick) and the handbooks' own new proficiencies
+   (Alertness, Intimidation…): they are only in the kit's description.
 5. Drag weapon proficiencies from *AD&D 2e Weapon Proficiencies* and nonweapon proficiencies
    from *Nonweapon Proficiencies (PHB)*. ARS counts the slots used and available.
 
@@ -55,6 +59,8 @@ Filled from the CD-ROM, for each level:
 - **Class Points**: the rogue skill points of thieves and bards.
 - **Turn Rank**: for the classes that turn undead.
 - Spell slots and caster level.
+- Psionicist: disciplines, sciences, devotions and defense modes per level (*Skills & Powers*
+  Table 80). After 20th level they stay at the 20th-level values.
 
 Also filled: the weapon and nonweapon proficiency slots and the non-proficiency penalty
 (checked against PHB Table 34), and the class abilities with the level they are gained at.

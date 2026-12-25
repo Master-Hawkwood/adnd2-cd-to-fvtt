@@ -80,6 +80,10 @@ _PACK_SRC_BASE = os.path.join(tempfile.gettempdir(), "adnd2-compendium-src")
 
 # Phase 2 — HTML rulebooks
 SOURCE_BASE  = "cd-rom/MACBOOKS/HTML"
+# The Complete Book of Elves is missing from the MACBOOKS tree: it is only on the
+# CD-ROM as WebHelp pages (almost the same HTML).
+CBE_BASE     = "cd-rom/WEBHELP/CBE"
+_CBE_TOC_PAGE = 'DD04706.HTM'
 # Optional errata override tree. The AD&D Core Rules 2.0 CD-ROM ships the 1995
 # reprint text, which predates TSR's official errata. If the user drops corrected
 # rulebook pages here (same HTML format as the CD; e.g. the WebHelp pages from the
@@ -153,6 +157,11 @@ FOLDERS = [
             {"key": "CRH",  "name": "Complete Ranger's Handbook",          "prefix": "CRH", "mode": "chapters"},
             {"key": "CPAH", "name": "Complete Paladin's Handbook",         "prefix": "CPA", "mode": "chapters"},
             {"key": "CBD",  "name": "Complete Book of Dwarves",            "prefix": "CBD", "mode": "chapters"},
+            {"key": "CBE",  "name": "Complete Book of Elves",              "prefix": "DD",  "mode": "chapters",
+             # first page of each chapter (its TOC page has no chapter markup)
+             "chapters": ["DD04707", "DD04708", "DD04709", "DD04710", "DD04725", "DD04744", "DD04750",
+                          "DD04755", "DD04760", "DD04763", "DD04767", "DD04775", "DD04798", "DD04807",
+                          "DD04815", "DD04823", "DD04824"]},
             {"key": "CBGH", "name": "Complete Book of Gnomes & Halflings", "prefix": "CBG", "mode": "chapters"},
         ],
     },
@@ -209,6 +218,31 @@ class TitleParser(HTMLParser):
         if tag == 'title': self._in = False
     def handle_data(self, data):
         if self._in: self.title += data
+
+
+def _book_dir(book_key):
+    """Folder of a rulebook's HTML pages on the CD-ROM."""
+    return CBE_BASE if book_key == 'CBE' else os.path.join(SOURCE_BASE, book_key)
+
+
+def _source_page_html(rel, start=None, end=None):
+    """Clean HTML of a rulebook page `rel` ("CBE/DD04806.HTM"), or only the part
+    between the `start` and `end` heading texts. '' if the page or the start
+    heading is not there."""
+    book_key, fn = rel.split('/')
+    path = os.path.join(_book_dir(book_key), fn)
+    if not os.path.exists(path):
+        return ''
+    with open(path, encoding='cp1252') as fh:
+        raw = fh.read()
+    if start:
+        i = raw.find(f'<B>{start}')
+        if i < 0:
+            return ''
+        j = raw.find(f'<B>{end}', i + 1) if end else -1
+        raw = f'<HTML><BODY>{raw[i:j] if j > 0 else raw[i:]}</BODY></HTML>'
+    soup = BeautifulSoup(raw, 'html.parser')
+    return _clean_html_body(soup.find('body') or soup, soup, book_key, {})
 
 
 def extract_title(filepath):
@@ -353,6 +387,19 @@ def build_chapters(book_dir, book_prefix, toc_entries):
 
     return chapters
 
+
+def _chapters_from_starts(book_dir, starts):
+    """Chapters of a book whose first pages are listed in FOLDERS. Each title is
+    the <TITLE> of the chapter's first page."""
+    files = sorted(f for f in _listdir(book_dir) if f.upper().endswith('.HTM'))
+    chapters = []
+    for f in files:
+        if f.upper()[:-4] in starts:
+            chapters.append({'title': extract_title(os.path.join(book_dir, f)), 'files': []})
+        if chapters:
+            chapters[-1]['files'].append(f)
+    return chapters
+
 # ─── HTML cleaning ────────────────────────────────────────────────────────────
 
 BLOCK_TAGS = {'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'table', 'pre', 'ul', 'ol', 'blockquote'}
@@ -418,10 +465,23 @@ def restructure_paragraphs(body, soup):
                     node.extract()
         inline_buf.clear()
 
+    # A few WebHelp pages put their text INSIDE <p>…</p>: a table in there is
+    # brought up to the top level, plain text stays a paragraph.
+    flat = []
     for child in children:
+        if getattr(child, 'name', None) == 'p' and child.find('table'):
+            flat += list(child.children)
+        else:
+            flat.append(child)
+
+    for child in flat:
         name = getattr(child, 'name', None)
 
-        if name == 'p':
+        if name == 'p' and child.get_text(strip=True):
+            flush()
+            child.extract()
+            new_nodes.append(child)
+        elif name == 'p':
             # Paragraph separator → flush buffer, discard the empty <p>
             flush()
             child.extract()
@@ -455,7 +515,8 @@ def process_fonts(body, soup, src_dir_files, book_key):
 
     # Remove TOC back-links (links to *00000.htm*)
     for a in body.find_all('a', href=True):
-        if '00000.htm' in a.get('href', '').lower():
+        href = a.get('href', '')
+        if '00000.htm' in href.lower() or href.upper() == _CBE_TOC_PAGE:
             a.decompose()
 
     # Handle images (case-insensitive lookup on Linux)
@@ -469,7 +530,7 @@ def process_fonts(body, soup, src_dir_files, book_key):
             dest_dir = os.path.join(OUTPUT_IMG, book_key)
             os.makedirs(dest_dir, exist_ok=True)
             dest = os.path.join(dest_dir, actual)
-            src_path = os.path.join(SOURCE_BASE, book_key, actual)
+            src_path = os.path.join(_book_dir(book_key), actual)
             if not os.path.exists(dest):
                 copy_image_white_bg(src_path, dest)
             img['src'] = f'modules/{MODULE_ID}/images/{book_key}/{actual}'
@@ -1259,6 +1320,32 @@ def _phb_group_rules():
     _phb_group_rules_cache = rules
     return rules
 
+# Psionicist powers per level: Skills & Powers Table 80 (CLASS.DAT has none).
+_SP_PSIONIC_PROGRESSION_FILE = 'SP00353.HTM'
+_psionic_progression_cache = None
+
+def _psionic_progression():
+    """{level: rank['psionic'] values} read from S&P Table 80: disciplines,
+    sciences, devotions and defense modes (second number of "Att/Def"). `psp`
+    stays 0: ARS then rolls the PSPs itself at each level."""
+    global _psionic_progression_cache
+    if _psionic_progression_cache is None:
+        path = os.path.join(SOURCE_BASE, 'SP', _SP_PSIONIC_PROGRESSION_FILE)
+        text = ''
+        if os.path.exists(path):
+            text = open(path, encoding='cp1252', errors='replace').read()
+            text = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', text))
+        table = {}
+        for m in re.finditer(r'\b(\d+) (\d+) (\d+) (\d+) \d+/(\d+)', text):
+            lvl, disc, sci, dev, dfn = map(int, m.groups())
+            if lvl == len(table) + 1:
+                table[lvl] = {"disciplines": disc, "sciences": sci, "devotions": dev,
+                              "defenseModes": dfn, "psp": 0}
+        if not table:
+            print("  WARNING: Skills & Powers Table 80 not found — psionicists get no powers per level")
+        _psionic_progression_cache = table
+    return _psionic_progression_cache
+
 def _reconcile_classes_with_phb(classes):
     """Replace CLASS.DAT values that contradict their group's PHB tables."""
     rules = _phb_group_rules()
@@ -1615,117 +1702,186 @@ _KIT_CLASS_KEYWORDS = [
 ]
 
 
-def _kit_match_norm(s):
-    """Normalize for kit-title / qualifier matching: DROP parenthetical content
-    (book suffixes like '(Comp. Bard's Handbook)', flavor notes like
-    '(native tongue)'), then lowercase + alnum-tokenize."""
-    s = re.sub(r'\([^)]*\)', ' ', s)
-    return re.sub(r'\s+', ' ', re.sub(r'[^a-z0-9]+', ' ', s.lower())).strip()
+# Handbook page of each PARTS.DAT kit, in record order (8 per line). Decided once
+# by comparing each record's prose with every kit page: kit names repeat from one
+# book to another (Skills & Powers, class handbooks, race handbooks), so a title
+# match gave some kits the page of another book's kit.
+_KIT_PAGES = (
+    'SP00103 SP00104 SP00106 SP00107 SP00108 SP00109 SP00110 SP00111 '   # 0
+    'SP00112 SP00113 SP00114 SP00115 SP00116 SP00117 SP00118 SP00129 '   # 8
+    'SP00119 SP00120 SP00121 SP00124 SP00125 SP00127 SP00128 SP00130 '   # 16
+    'SP00131 SP00132 SP00133 SP00122 SP00126 CBT00045 SP00102 CBT00046 '   # 24
+    'CBT00047 CBT00049 CBT00050 CBT00051 CBT00052 CBT00053 CBT00054 CBT00055 '   # 32
+    'CBT00057 CBT00059 CBT00060 CBT00061 CBH00013 CBH00014 CBH00015 CBH00016 '   # 40
+    'CBH00017 CBH00018 CBH00019 CBH00020 CBH00021 CBH00022 CBH00023 CBH00024 '   # 48
+    'CBH00025 CFH00033 CFH00034 CFH00035 CFH00036 CFH00037 CFH00039 CFH00038 '   # 56
+    'CFH00040 CFH00041 CFH00043 CFH00046 CPR00147 CPR00148 CPR00149 CPR00150 '   # 64
+    'CPR00151 CPR00152 CPR00155 CPR00153 CPR00154 CPR00156 CDH00026 CDH00021 '   # 72
+    'CDH00022 CDH00025 CDH00023 CDH00027 CFH00042 CDH00028 CDH00029 CDH00030 '   # 80
+    'CDH00031 CDH00032 CDH00033 CDH00034 CRH00034 CRH00033 CRH00035 CRH00036 '   # 88
+    'CDH00024 CRH00039 CRH00037 CRH00038 CRH00040 CRH00041 CRH00042 CRH00044 '   # 96
+    'CRH00045 CRH00047 CRH00046 CFH00042 CBT00056 CFH00045 CBT00058 DD04797 '   # 104
+    'CWH00059 CWH00060 CWH00061 CWH00063 CWH00064 CWH00065 CWH00066 CWH00067 '   # 112
+    'CWH00068 CPA00030 CPA00029 CPA00031 CPA00032 CPA00033 CPA00034 CPA00035 '   # 120
+    'CPA00036 CPA00037 CPA00039 CPA00040 CPA00041 CPA00043 CBD00045 CBD00046 '   # 128
+    'CBD00048 CBD00047 CBD00049 CBD00050 CBD00051 CBD00052 CBD00053 CBD00058 '   # 136
+    'CBD00055 CBD00056 CBD00057 CBD00060 CBD00061 CBD00062 CBD00064 CBD00065 '   # 144
+    'CBD00067 CBD00066 CBD00069 CBD00070 CBD00071 CBD00072 CBG00040 CBG00041 '   # 152
+    'CBG00042 CBG00043 CBG00044 CBG00045 CBG00046 CBG00047 CBG00048 CBG00049 '   # 160
+    'DD04794 DD04789 DD04782 DD04792 DD04780 DD04795 DD04787 DD04790 '   # 168
+    'DD04783 DD04784 CBG00092 CBG00093 CBG00095 CBG00096 CBG00097 CBG00098 '   # 176
+    'CBG00099 CBG00100 CBG00102 CBG00103 CBG00104 CBG00105 CBG00106 CBG00107 '   # 184
+    'CBG00108 CBG00109 CPA00042 CBH00030 CBH00031 CBH00032 CBH00033 CWH00062 '   # 192
+    'CWH00062 CWH00062 CFH00044 CBT00048 CBG00101 CPA00038 CRH00043 CBG00094 '   # 200
+).split()
+_KIT_PAGE_BOOK = {'SP0': 'SP', 'CBT': 'CBT', 'CBH': 'CBH', 'CFH': 'CFH', 'CPR': 'CPRH',
+                  'CDH': 'CDH', 'CRH': 'CRH', 'CWH': 'CWH', 'CPA': 'CPAH', 'CBD': 'CBD',
+                  'CBG': 'CBGH', 'DD0': 'CBE'}
+
+def _kit_page(kit_index):
+    """(book key, page path) of a kit's handbook page, or None."""
+    if kit_index >= len(_KIT_PAGES):
+        return None
+    page = _KIT_PAGES[kit_index]
+    book = _KIT_PAGE_BOOK[page[:3]]
+    path = os.path.join(_book_dir(book), page + '.HTM')
+    return (book, path) if os.path.exists(path) else None
 
 
-def _kit_prof_norm(s):
-    """Normalize for proficiency-name matching: KEEP parenthetical content (it can
-    be the discriminator, e.g. 'Riding (Land-Based)' → 'Riding, Land-Based'),
-    turning punctuation into spaces."""
-    return re.sub(r'\s+', ' ', re.sub(r'[^a-z0-9]+', ' ', s.lower())).strip()
-
-
-_kit_html_index_cache = None
-
-
-def _kit_html_index():
-    """Build (and cache) {normalized kit name → (book_key, filepath)} from the kit
-    handbooks' HTM <TITLE>s. Each kit is one file titled '<Kit> (Comp. … Handbook)'."""
-    global _kit_html_index_cache
-    if _kit_html_index_cache is not None:
-        return _kit_html_index_cache
-    idx = {}
-    for book in [b for b, _ in _KIT_CLASS_BOOKS] + _KIT_RACE_BOOKS:
-        d = os.path.join(SOURCE_BASE, book)
-        if not os.path.isdir(d):
-            continue
-        for f in sorted(_listdir(d)):
-            if not f.upper().endswith('.HTM'):
-                continue
-            try:
-                with open(os.path.join(d, f), encoding='latin-1') as fh:
-                    head = fh.read(1200)
-            except OSError:
-                continue
-            m = re.search(r'<TITLE>(.*?)</TITLE>', head, re.I | re.S)
-            if not m:
-                continue
-            key = _kit_match_norm(m.group(1))
-            if key:
-                idx.setdefault(key, (book, os.path.join(d, f)))
-    _kit_html_index_cache = idx
-    return idx
-
-
-def _match_kit_page(name):
-    """Match a DAT kit name to its handbook HTM page. Tries the full name, then the
-    name minus a trailing ', <Race>'/', <Class>' qualifier. Returns (book, path)."""
-    idx = _kit_html_index()
-    base = re.sub(r'\(cre\)', '', name, flags=re.I)
-    cands = [base]
-    parts = [p.strip() for p in base.split(',')]
-    if len(parts) > 1:
-        cands.append(parts[0])
-    for c in cands:
-        hit = idx.get(_kit_match_norm(c))
-        if hit:
-            return hit
-    return None
-
-
-_KIT_BONUS_RE = re.compile(r'Bonus Proficiencies\s*:|Bonus(?:es)?\b\s*:', re.I)
-_KIT_NEXT_LABEL_RE = re.compile(
-    r'(Suggested|Recommended|Required|Allowed|Barred|Armor|Equipment|Special|Notes|'
-    r'Weapon Prof|Nonweapon Prof)\b\s*:', re.I)
-_KIT_PROF_GROUP_RE = re.compile(
-    r'^\((?:warrior|wizard|priest|rogue|general|psionicist)\)\s*', re.I)
-
-
-def _split_profs(seg):
-    """Paren-aware split of a 'A, B (x, y), C' proficiency list on top-level
-    commas/semicolons/periods (so the comma inside '(Land-based, horse)' is kept)."""
-    out, depth, cur = [], 0, []
-    for ch in seg:
-        if ch == '(':
-            depth += 1
-        elif ch == ')':
-            depth = max(0, depth - 1)
-        if ch in ',;.' and depth == 0:
-            tok = ''.join(cur).strip()
-            if tok:
-                out.append(tok)
-            cur = []
-        else:
-            cur.append(ch)
-    tok = ''.join(cur).strip()
-    if tok:
-        out.append(tok)
-    return [t for t in out if 1 < len(t) <= 45]
-
-
-def _kit_bonus_profs(filepath):
-    """Extract the mandatory 'Bonus' nonweapon proficiencies a kit's HTM page grants
-    free of slot cost ('Nonweapon Proficiencies: Bonuses: …'). Returns a name list
-    (empty when the handbook grants none, e.g. thief kits)."""
-    try:
-        with open(filepath, encoding='latin-1') as fh:
-            raw = fh.read()
-    except OSError:
-        return []
-    text = ' '.join(BeautifulSoup(raw, 'html.parser').get_text(' ').split())
-    m = _KIT_BONUS_RE.search(text)
-    if not m:
-        return []
-    seg = text[m.end():]
-    nx = _KIT_NEXT_LABEL_RE.search(seg)
-    if nx:
-        seg = seg[:nx.start()]
-    return _split_profs(seg[:300])
+# Free proficiencies of each kit, by kit index: the ones its page grants outright
+# and that exist in the compendium. Choices ("Tracking or Set Snares"), crafts and
+# the handbooks' own new proficiencies are left to the description. "@2" = gained
+# at 2nd level.
+_KIT_BONUS_PROFS = {
+    # Complete Bard's Handbook
+    44: ('Singing', 'Musical Instrument', 'Reading/Writing', 'Local History'),
+    45: ('Reading/Writing', 'Local History', 'Blind-fighting', 'Juggling'),
+    46: ('Disguise', 'Forgery', 'Gaming'),
+    47: ('Dancing', 'Etiquette', 'Languages, Ancient'),
+    48: ('Dancing', 'Direction Sense', 'Languages, Modern', 'Musical Instrument'),
+    49: ('Etiquette', 'Heraldry', 'Local History', 'Reading/Writing'),
+    50: ('Dancing', 'Juggling', 'Tumbling'),
+    51: ('Juggling', 'Jumping', 'Tightrope Walking', 'Tumbling'),
+    52: ('Ancient History', 'Languages, Ancient', 'Navigation', 'Reading/Writing'),
+    53: ('Animal Lore', 'Musical Instrument', 'Singing', 'Survival'),
+    54: ('Artistic Ability', 'Languages, Modern', 'Reading/Writing'),
+    55: ('Ancient History', 'Local History', 'Singing'),
+    56: ('Disguise', 'Languages, Modern', 'Reading/Writing'),
+    195: ('Musical Instrument', 'Spellcraft'),
+    196: ('Musical Instrument', 'Reading/Writing', 'Singing', 'Spellcraft'),
+    197: ('Ancient History', 'Languages, Ancient', 'Languages, Modern', 'Reading/Writing'),
+    198: ('Agriculture', 'Dancing', 'Spellcraft'),
+    # Complete Fighter's Handbook
+    57: ('Riding, Land-Based', 'Animal Training'),
+    58: ('Endurance',),
+    59: ('Animal Training', 'Riding, Land-Based'),
+    60: ('Endurance',),
+    61: ('Riding, Land-Based', 'Etiquette'),
+    62: ('Ancient History', 'Fire-building'),
+    63: ('Charioteering', 'Tumbling'),
+    64: ('Etiquette', 'Heraldry', 'Riding, Land-Based'),
+    66: ('Etiquette', 'Riding, Land-Based'),
+    67: ('Survival', 'Endurance'),
+    84: ('Direction Sense', 'Fire-building'),
+    107: ('Rope Use', 'Seamanship'),
+    109: ('Etiquette', 'Tumbling'),
+    202: ('Direction Sense', 'Weather Sense', 'Endurance', 'Survival'),
+    # Complete Priest's Handbook
+    68: ('Riding, Land-Based', 'Animal Training'),
+    69: ('Endurance',),
+    70: ('Tumbling',),
+    71: ('Etiquette', 'Heraldry', 'Riding, Land-Based'),
+    72: ('Religion',),
+    73: ('Etiquette',),
+    76: ('Weather Sense',),
+    77: ('Reading/Writing',),
+    # Complete Ranger's Handbook
+    92: ('Survival',),
+    97: ('Herbalism',),
+    101: ('Survival',),
+    102: ('Mountaineering',),
+    103: ('Swimming',),
+    104: ('Religion',),
+    206: ('Direction Sense',),
+    # Complete Wizard's Handbook
+    112: ('Reading/Writing',),
+    113: ('Riding, Land-Based', 'Animal Training'),
+    114: ('Endurance', 'Survival', 'Weather Sense'),
+    115: ('Astrology', 'Religion'),
+    116: ('Etiquette', 'Heraldry', 'Riding, Land-Based'),
+    119: ('Herbalism',),
+    120: ('Etiquette', 'Artistic Ability'),
+    199: ('Endurance',), 200: ('Endurance',), 201: ('Endurance',),
+    # Complete Paladin's Handbook
+    124: ('Etiquette',),
+    130: ('Riding, Land-Based',),
+    131: ('Riding, Airborne',),
+    133: ('Animal Lore',),
+    205: ('Healing',),
+    # Complete Book of Dwarves
+    134: ('Animal Lore', 'Animal Training', 'Endurance'),
+    135: ('Endurance', 'Local History'),
+    136: ('Endurance', 'Fire-building'),
+    137: ('Endurance',),
+    138: ('Endurance', 'Singing'),
+    139: ('Endurance', 'Etiquette', 'Heraldry'),
+    140: ('Appraising', 'Endurance', 'Survival'),
+    141: ('Animal Training', 'Endurance', 'Riding, Land-Based'),
+    142: ('Artistic Ability', 'Bowyer/Fletcher', 'Endurance'),
+    143: ('Endurance', 'Religion'),
+    144: ('Artistic Ability', 'Endurance', 'Religion'),
+    145: ('Disguise', 'Endurance', 'Religion'),
+    146: ('Endurance', 'Etiquette', 'Religion'),
+    147: ('Endurance', 'Religion'),
+    148: ('Religion',),
+    149: ('Endurance', 'Religion', 'Singing'),
+    150: ('Languages, Modern',),
+    152: ('Animal Lore',),
+    153: ('Carpentry',),
+    154: ('Disguise', 'Endurance'),
+    155: ('Appraising', 'Endurance', 'Navigation'),
+    156: ('Endurance', 'Tracking'),
+    157: ('Endurance', 'Swimming'),
+    # Complete Book of Gnomes & Halflings
+    161: ('Tumbling',),
+    162: ('Ventriloquism',),
+    163: ('Reading/Writing',),
+    164: ('Etiquette',),
+    167: ('Set Snares',),
+    179: ('Survival', 'Tracking'),
+    183: ('Blind-fighting',),
+    185: ('Gaming',),
+    186: ('Local History',),
+    187: ('Disguise@2',),
+    188: ('Direction Sense',),
+    190: ('Musical Instrument',),
+    191: ('Healing',),
+    192: ('Herbalism', 'Survival'),
+    193: ('Astrology',),
+    204: ('Appraising',),
+    # Complete Book of Elves (weapon proficiencies included)
+    111: ('Blind-fighting',),
+    168: ('Ancient History', 'Engineering'),
+    169: ('Blind-fighting', 'Dancing'),
+    170: ('Bowyer/Fletcher', 'Hunting'),
+    171: ('Hunting', 'Tracking'),
+    172: ('Sickle', 'Healing', 'Herbalism'),
+    173: ('Disguise', 'Forgery', 'Tightrope Walking'),
+    174: ('Appraising', 'Spellcraft', 'Tightrope Walking'),
+    175: ('Long bow', 'Long sword', 'Spellcraft'),
+    176: ('Quarterstaff', 'Long bow', 'Endurance', 'Running', 'Set Snares'),
+    177: ('Riding, Airborne', 'Animal Handling', 'Animal Training'),
+}
+# How the pages word a proficiency when it is not its compendium name.
+_KIT_PROF_WORDING = {
+    'Riding, Land-Based': r'Riding,? \(?Land.?based|Land-based Riding',
+    'Riding, Airborne':   r'Airborne Riding|Air-Based Riding',
+    'Languages, Modern':  r'Languages \(modern|modern languages',
+    'Languages, Ancient': r'Languages \(ancient',
+    'Fire-building':      r'Fire.?building',
+    'Blind-fighting':     r'Blind.?fighting',
+    'Appraising':         r'Apprais(?:ing|al)',
+}
 
 
 # Race-book (CBD/CBGH) kits are grouped under class chapters ("Warrior Kits",
@@ -1773,6 +1929,8 @@ def _kit_class(name, book, filepath=None):
     """Folder/class label for a kit: its class-handbook's class if matched in one;
     for race handbooks, the class of the kit's chapter; else a generic class
     keyword in the name; else 'General'."""
+    if book == 'SP':          # Skills & Powers kits are open to every class
+        return 'General'
     cls = dict(_KIT_CLASS_BOOKS).get(book) if book else None
     if cls:
         return cls
@@ -5338,6 +5496,10 @@ def _build_class_ranks(cls):
     real_n = min(_CLASS_MAX_RANKS, max(len(xp_table), len(thaco_table)))
     if real_n == 0:
         return []
+    # Table 80 stops at 20th level and High-Level Campaigns has no psionicist
+    # table: later levels keep the last row.
+    psi_table = _psionic_progression() if group_name == 'psionicist' else {}
+    no_powers = {"disciplines": 0, "sciences": 0, "devotions": 0, "defenseModes": 0, "psp": 0}
     ranks = []
     for i in range(real_n):
         level = i + 1
@@ -5412,9 +5574,9 @@ def _build_class_ranks(cls):
             "spell": spl,
             "arcane": arcane,
             "divine": divine,
-            "psionic": {"disciplines": 0, "sciences": 0, "devotions": 0,
-                        "defenseModes": 0, "psp": 0},
-            "casterlevel": {"arcane": caster_arcane, "divine": caster_divine, "psionic": 1},
+            "psionic": dict(psi_table[min(level, max(psi_table))] if psi_table else no_powers),
+            "casterlevel": {"arcane": caster_arcane, "divine": caster_divine,
+                            "psionic": level if group_name == 'psionicist' else 1},
         })
     return ranks
 
@@ -7816,7 +7978,7 @@ def make_spell_item(spell, desc_override_rel=None):
     # Description: normally by name lookup; when the DAT name diverges from the
     # page title (desc_override_rel set from _SPELL_DESC_HTM_INDEX), read it from
     # the hard-coded source path instead so the spell isn't dropped.
-    description = ''
+    description = spell.get('description_html', '')
     if desc_override_rel:
         description = _spell_description_from_path(desc_override_rel)
     if not description:
@@ -10965,6 +11127,24 @@ _ITEM_SPELL_POWERS = {
 # PARTS.DAT records with no description of their own that share another
 # record's DMG text (the 50% "with transmutation" variant of a wand).
 _ITEM_DESCRIPTION_FROM = {2448: 2343}   # Wand of Earth and Stone (Transmutation)
+# PARTS.DAT index → (page, first heading, next heading) for items whose name does
+# not lead to their page. Replaces the description found by name, if any.
+_ITEM_DESCRIPTION_PAGE = {
+    200:  ('CBE/DD04805.HTM', 'Flare Arrow', 'Message Arrow'),   # Elven bow, flare arrow
+    201:  ('CBE/DD04805.HTM', 'Message Arrow', None),            # Elven bow, message arrow
+    202:  ('CBE/DD04804.HTM', None, None),                       # Elven bow
+    778:  ('AEG/AEG00021.HTM', None, None),                      # Full armor, elven chain
+    1910: ('CBE/DD04801.HTM', None, None),                       # Honey leather
+    1911: ('CBE/DD04802.HTM', None, None),                       # Sashling
+    1912: ('CBE/DD04803.HTM', None, None),                       # Thistledown
+    1945: ('CBE/DD04800.HTM', None, None),                       # Elven harp (small)
+    1946: ('CBE/DD04800.HTM', None, None),                       # Elven harp (large)
+    1947: ('CBE/DD04799.HTM', None, None),                       # Feywine
+    **{i: ('CBE/DD04806.HTM', None, None) for i in (782, *range(870, 876))},   # elven plate (+N)
+    **{i: ('DMG/DMG00893.HTM', None, None) for i in range(864, 870)},          # elven chain +N
+    # armor of blending without a text of its own
+    **{i: ('DMG/DMG00889.HTM', None, None) for i in (794, 795, 804, *range(935, 970), *range(1005, 1010))},
+}
 
 _NUMBER_WORDS = {'once': 1, 'twice': 2, 'thrice': 3, 'one': 1, 'two': 2,
                  'three': 3, 'four': 4, 'five': 5, 'six': 6, 'seven': 7,
@@ -11277,6 +11457,12 @@ def migrate_items():
         src = _ITEM_DESCRIPTION_FROM.get(part_index)
         if src is not None and not desc_by_index[part_index].strip():
             item['system']['description'] = desc_by_index.get(src, '')
+        if part_index in _ITEM_DESCRIPTION_PAGE:
+            html_page = _source_page_html(*_ITEM_DESCRIPTION_PAGE[part_index])
+            if html_page:
+                item['system']['description'] = html_page
+            else:
+                print(f"  WARNING: {item['name']}: description page not found")
         powers_added += _add_item_spell_powers(item, part_index)
         mech_added += _add_item_mechanic_actions(item, part_index)
         detect_added += _add_item_detections(item, part_index)
@@ -11309,6 +11495,38 @@ def migrate_items():
     return count
 
 
+# Spells of the Complete Book of Elves: they are on its page only, SPELLS.DAT does
+# not have them. (heading, next heading, lists that get the spell)
+_CBE_SPELL_PAGE = 'CBE/DD04808.HTM'
+_CBE_SPELLS = [('Camouflage', 'Conduit', ('wizard', 'priest')),
+               ('Conduit', 'Seeking', ('wizard',)),
+               ('Seeking', None, ('wizard', 'priest'))]
+_CBE_SPELL_FIELDS = {
+    'level': r'Level:.*?(\d)', 'range': r'Range:\s*(.*?)\s*Components:',
+    'components': r'Components:\s*(.*?)\s*Duration:', 'duration': r'Duration:\s*(.*?)\s*Casting Time:',
+    'casting_time': r'Casting Time:\s*(.*?)\s*Area of Effect:',
+    'area_of_effect': r'Area of Effect:\s*(.*?)\s*Saving Throw:',
+    'saving_throw': r'Saving Throw:\s*(\S+)', 'school': r'\(([^)]*)\)'}
+
+
+def _cbe_spells():
+    """Records like those of SPELLS.DAT, read from the book's page."""
+    out = []
+    for name, following, lists in _CBE_SPELLS:
+        page = _source_page_html(_CBE_SPELL_PAGE, name, following)
+        text = _text_of(page)
+        found = {k: re.search(rx, text) for k, rx in _CBE_SPELL_FIELDS.items()}
+        if not all(found.values()):
+            print(f"  WARNING: Complete Book of Elves spell not read: {name}")
+            continue
+        rec = {k: m.group(1) for k, m in found.items()}
+        rec.update(name=name, level=int(rec['level']), description_html=page, spheres=[],
+                   schools=[x.strip() for x in rec['school'].split(',')],
+                   components=re.sub(r',\s*', ', ', rec['components']))
+        out += [dict(rec, class_type=lst) for lst in lists]
+    return out
+
+
 def migrate_spells():
     """Phase 3: write the spells pack from SPELLS.DAT, foldered Wizard/Priest by
     level. Pass A builds each `spell` Item and DROPS any whose description lookup
@@ -11320,6 +11538,7 @@ def migrate_spells():
     spells = _spell_records()
     if not spells:
         print("  No spells parsed."); return 0
+    spells = spells + _cbe_spells()     # after the DAT records: their indices do not move
     db = _open_pack(OUTPUT_PACKS['spells'])
     # Folder hierarchy: Wizard Spells/Level N, Priest Spells/Level N,
     # plus Priest Spells/Quest & Other for the 29 special priest spells
@@ -13549,7 +13768,7 @@ _KIT_ABILITY_SECTION_RE = re.compile(
 # are generic English section names, not copyrighted content.
 _KIT_SECTION_LABEL_RE = re.compile(
     r'^(Description|Role|Secondary Skills?|Weapon Proficien\w*|Nonweapon Proficien\w*|'
-    r'Bonus Proficien\w*|Equipment|Money|Starting|Wealth(?: Options?)?|Special Benefits?|'
+    r'Bonus (?:Nonweapon )?Proficien\w*|Distinctive Appearance|Equipment|Money|Starting|Wealth(?: Options?)?|Special Benefits?|'
     r'Special Hindrances?|Benefits?(?:/Hindrances?)?|Hindrances?|Races?|Notes?|'
     r'Recommended|Required|Suggested|Allowed|Barred|Restrictions?)\b', re.I)
 
@@ -13634,63 +13853,73 @@ def migrate_kits():
         ab_folders[c] = fid
 
     # Link map: name → (id, name, img, pack-key, type) read back from the skills and
-    # weapon-proficiency packs (written earlier in the run). Keyed by _kit_prof_norm
-    # so a kit's bonus-prof name resolves to its compendium item.
+    # weapon-proficiency packs (written earlier in the run). Keyed by item name.
+    # The handbooks use the Player's Handbook proficiency rules: the Skills &
+    # Powers versions of the same proficiencies are left out.
     link_map = {}
     for packkey in ('skills', 'proficiencies'):
         src_dir = os.path.join(_PACK_SRC_BASE, os.path.basename(OUTPUT_PACKS[packkey]))
         if not os.path.isdir(src_dir):
             continue
-        for fname in _listdir(src_dir):
-            if not fname.endswith('.json'):
-                continue
-            with open(os.path.join(src_dir, fname), encoding='utf-8') as fh:
-                it = json.load(fh)
-            if 'img' not in it or it.get('type') not in ('skill', 'proficiency'):
-                continue
-            link_map.setdefault(_kit_prof_norm(it['name']),
-                                (it['_id'], it['name'], it['img'], packkey, it['type']))
+        docs = []
+        for fname in sorted(_listdir(src_dir)):
+            if fname.endswith('.json'):
+                with open(os.path.join(src_dir, fname), encoding='utf-8') as fh:
+                    docs.append(json.load(fh))
+        dirs = {d['_id']: d for d in docs if str(d.get('_key', '')).startswith('!folders!')}
+        def _in_sp_folder(it):
+            f = dirs.get(it.get('folder'))
+            while f:
+                if f['name'].endswith('(S&P)'):
+                    return True
+                f = dirs.get(f.get('folder'))
+            return False
+        for it in docs:
+            if it.get('type') in ('skill', 'proficiency') and 'img' in it and not _in_sp_folder(it):
+                link_map.setdefault(it['name'], (it['_id'], it['name'], it['img'], packkey, it['type']))
 
     # Cache each handbook dir's case-insensitive filename map for clean_html_file.
     srcfiles = {}
     def _srcfiles(book):
         if book not in srcfiles:
-            d = os.path.join(SOURCE_BASE, book)
+            d = _book_dir(book)
             srcfiles[book] = ({f.upper(): f for f in _listdir(d)}
                               if os.path.isdir(d) else {})
         return srcfiles[book]
 
     count = matched_n = linked = abilities_written = 0
-    for kit in kits:
-        page = _match_kit_page(kit['name'])
+    for kit_index, kit in enumerate(kits):
+        page = _kit_page(kit_index)
         if page:
             book, filepath = page
             matched_n += 1
             desc = clean_html_file(filepath, book, _srcfiles(book))
-            bonus = _kit_bonus_profs(filepath)
+            if book == 'CBE':        # its section labels start with a bullet
+                desc = re.sub(r'<p>\s*(?:<span[^>]*>\s*)?·(?:\s*</span>)?\s*', '<p>', desc)
             cls = _kit_class(kit['name'], book, filepath)
         else:
-            book, desc, bonus = None, None, []
+            book, desc = None, None
             cls = _kit_class(kit['name'], None)
 
         item = make_kit_item(kit, _kit_icon(kit['name']), description_html=desc)
         kit_uuid = f"Compendium.{MODULE_ID}.adnd2-backgrounds.Item.{item['_id']}"
 
-        # Auto-grant the mandatory bonus proficiencies, linked to their items.
-        seen = set()
-        for prof in bonus:
-            stripped = _KIT_PROF_GROUP_RE.sub('', prof)         # drop "(Warrior) " etc.
-            ent = (link_map.get(_kit_prof_norm(stripped))       # keep paren content
-                   or link_map.get(_kit_match_norm(stripped)))  # then drop it
-            if not ent or ent[0] in seen:
+        # Free proficiencies, linked to their items. Each one is granted only if
+        # the kit's page names it.
+        page_text = _text_of(desc or _kit_description_html(kit.get('text', '')))
+        for prof in _KIT_BONUS_PROFS.get(kit_index, ()):
+            prof, _, level = prof.partition('@')
+            ent = link_map.get(prof)
+            if not ent or not re.search(_KIT_PROF_WORDING.get(prof, re.escape(prof)), page_text, re.I):
+                print(f"  WARNING: {kit['name']}: bonus proficiency not "
+                      f"{'found on its page' if ent else 'in the compendium'}: {prof}")
                 continue
-            seen.add(ent[0])
             sid, sname, simg, spack, stype = ent
             item['system']['itemList'].append({
                 "id": sid,
                 "uuid": f"Compendium.{MODULE_ID}.adnd2-{spack}.Item.{sid}",
                 "sourceuuid": kit_uuid,
-                "type": stype, "name": sname, "img": simg, "level": "0",
+                "type": stype, "name": sname, "img": simg, "level": level or "0",
             })
             linked += 1
 
@@ -13827,7 +14056,7 @@ def migrate_book(book_config, folder_id, db, stats, book_sort=0):
     book_key    = book_config['key']
     book_name   = book_config['name']
     book_prefix = book_config['prefix']
-    book_dir    = os.path.join(SOURCE_BASE, book_key)
+    book_dir    = _book_dir(book_key)
     mode        = book_config['mode']
 
     print(f"\n{'='*60}")
@@ -13849,7 +14078,10 @@ def migrate_book(book_config, folder_id, db, stats, book_sort=0):
             toc_file = os.path.join(book_dir, f'{book_prefix}00000.htm')
 
         toc_entries = parse_toc(toc_file) if os.path.exists(toc_file) else []
-        chapters = build_chapters(book_dir, book_prefix, toc_entries)
+        if book_config.get('chapters'):
+            chapters = _chapters_from_starts(book_dir, book_config['chapters'])
+        else:
+            chapters = build_chapters(book_dir, book_prefix, toc_entries)
         n_chapters = sum(1 for e in toc_entries if e['is_chapter'])
         print(f"  TOC chapters: {n_chapters}  →  pages to generate: {len(chapters)}")
 
@@ -14008,12 +14240,12 @@ def _normalize_source_case():
     the user's CD-ROM tree when the filesystem is case-sensitive and the tree is
     not already upper case. ERRATA_BASE is only resolved (its files are found by
     walking the tree, never by exact name)."""
-    global SOURCE_BASE, DATABASE_BASE, BITMAPS_BASE, ERRATA_BASE
+    global SOURCE_BASE, DATABASE_BASE, BITMAPS_BASE, ERRATA_BASE, CBE_BASE
     errata = _ci_resolve(ERRATA_BASE)
     if errata:
         ERRATA_BASE = errata
     mirror_root = None
-    for name in ('SOURCE_BASE', 'DATABASE_BASE', 'BITMAPS_BASE'):
+    for name in ('SOURCE_BASE', 'DATABASE_BASE', 'BITMAPS_BASE', 'CBE_BASE'):
         configured = globals()[name]
         actual = _ci_resolve(configured)
         if actual is None:

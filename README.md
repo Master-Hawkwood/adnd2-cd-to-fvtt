@@ -14,11 +14,11 @@ Running the script produces an `adnd2-compendium/` directory containing **11 Fou
 
 | Pack | Contents |
 |---|---|
-| `adnd2-journals` | 19 journal entries, 999 pages of rulebook text |
+| `adnd2-journals` | 20 journal entries, 1 016 pages of rulebook text |
 | `adnd2-races` | 53 race items (45 base + 8 CP variants) with ability modifiers, movement, and active effects |
 | `adnd2-classes` | 43 class items (26 base + 17 CP variants) with per-level advancement, PHB abilities gated by their acquisition level, and druid hierophant powers and advancement titles |
 | `adnd2-items` | 4 068 equipment items (weapons, armor, potions, magic items, gems) with AEG/DMG/C&T descriptions and gem prices. Items have actions: use/drink/read/activate for consumables and devices, 226 spell powers cast from magic items (staves, wands, rods, rings, potions…) with their charges or uses per day, 27 heal/damage actions (healing potions, ring of the ram, robe of stars…) and charge-spending strikes for staves and rods. Magic items are flagged as magic and magic weapons carry their attack/damage bonus |
-| `adnd2-spells` | 933 arcane and divine spells with cast actions (every reversible spell's reverse form is linked as a child of its primary), area-of-effect templates for 128 spells, auras for 22 area spells (chant, prayer, globes, silence…) and on-hit effects for mirror image and stoneskin |
+| `adnd2-spells` | 938 arcane and divine spells with cast actions (every reversible spell's reverse form is linked as a child of its primary), area-of-effect templates for 128 spells, auras for 22 area spells (chant, prayer, globes, silence…) and on-hit effects for mirror image and stoneskin |
 | `adnd2-powers` | 241 psionic powers with discipline and power score, plus 5 attack modes and 5 defense modes |
 | `adnd2-monsters` | 1 524 NPC actors with full stat blocks, biography, and icons |
 | `adnd2-proficiencies` | 106 weapon proficiency items |
@@ -68,6 +68,8 @@ your-working-dir/
     DATABASE/     ← *.DAT binary files
     MACBOOKS/
       HTML/       ← rulebook HTML files
+    WEBHELP/
+      CBE/        ← Complete Book of Elves (only there on the CD-ROM)
     BITMAPS/      ← icon sprite sheets
 ```
 
@@ -83,6 +85,7 @@ Open `migrate.py` and adjust the constants at the top of the file:
 
 ```python
 SOURCE_BASE   = "cd-rom/MACBOOKS/HTML"   # path to the HTML rulebooks
+CBE_BASE      = "cd-rom/WEBHELP/CBE"      # path to the Complete Book of Elves
 DATABASE_BASE = "cd-rom/DATABASE"         # path to the .DAT files
 BITMAPS_BASE  = "cd-rom/BITMAPS"          # path to the bitmap icons
 ```
